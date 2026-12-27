@@ -26,6 +26,7 @@ from oslo_config import cfg
 import tenacity
 import tooz
 from tooz import coordination
+from tooz import partitioner
 
 from gnocchi import chef
 from gnocchi import exceptions
@@ -60,7 +61,7 @@ class MetricProcessBase(cotyledon.Service):
         self._wake_up.set()
 
     def _configure(self):
-        member_id = (
+        self.member_id = (
             "%s.%s.%s" % (socket.gethostname(),
                           self.worker_id,
                           # NOTE(jd) Still use a uuid here so we're
@@ -68,7 +69,7 @@ class MetricProcessBase(cotyledon.Service):
                           # crash/restart
                           str(uuid.uuid4()))
         ).encode()
-        self.coord = get_coordinator_and_start(member_id,
+        self.coord = get_coordinator_and_start(self.member_id,
                                                self.conf.coordination_url)
         self.store = storage.get_driver(self.conf)
         self.incoming = incoming.get_driver(self.conf)
@@ -137,6 +138,7 @@ class MetricReporting(MetricProcessBase):
 class MetricProcessor(MetricProcessBase):
     name = "processing"
     GROUP_ID = b"gnocchi-processing"
+    PARTITIONS = 200
 
     def __init__(self, worker_id, conf):
         super(MetricProcessor, self).__init__(
@@ -164,7 +166,7 @@ class MetricProcessor(MetricProcessBase):
         self.fallback_tasks = list(self.incoming.iter_sacks())
         try:
             self.partitioner = self.coord.join_partitioned_group(
-                self.GROUP_ID, partitions=200)
+                self.GROUP_ID, partitions=self.PARTITIONS)
             LOG.info('Joined coordination group: %s',
                      self.GROUP_ID.decode())
         except tooz.NotImplemented:
@@ -199,9 +201,39 @@ class MetricProcessor(MetricProcessBase):
                 exc_info=True)
             raise tenacity.TryAgain(e)
 
+    def _update_partitioner(self):
+        """Make the hash ring match the members of the group.
+
+        A member that could not renew its lease in time, e.g. because the
+        coordination backend was unavailable, is removed from the group. Tooz
+        gets a new lease afterwards, but does not join the group again.
+
+        The members are compared to the ring itself, rather than applying the
+        join and leave events of `run_watchers`: once the ring and the members
+        tooz remembers differ, each run fails on the same event and the ring
+        is never updated again.
+        """
+        try:
+            members = self.coord.get_members(self.GROUP_ID).get()
+        except coordination.GroupNotCreated:
+            members = set()
+        if self.member_id not in members:
+            LOG.warning('Not a member of coordination group %s anymore, '
+                        'joining it again', self.GROUP_ID.decode())
+            new = self.coord.join_partitioned_group(
+                self.GROUP_ID, partitions=self.PARTITIONS)
+            LOG.info('Joined coordination group: %s', self.GROUP_ID.decode())
+        elif members != set(self.partitioner.ring.nodes):
+            new = partitioner.Partitioner(
+                self.coord, self.GROUP_ID, partitions=self.PARTITIONS)
+        else:
+            return
+        old, self.partitioner = self.partitioner, new
+        old.stop()
+
     def _get_sacks_to_process(self):
         try:
-            self.coord.run_watchers()
+            self._update_partitioner()
             if (not self._tasks or
                     self.group_state != self.partitioner.ring.nodes):
                 self.group_state = self.partitioner.ring.nodes.copy()
@@ -210,9 +242,9 @@ class MetricProcessor(MetricProcessBase):
                     if self.partitioner.belongs_to_self(
                         sack, replicas=self.conf.metricd.processing_replicas)]
         except tooz.NotImplemented:
-            # Do not log anything. If `run_watchers` is not implemented, it's
-            # likely that partitioning is not implemented either, so it already
-            # has been logged at startup with a warning.
+            # Do not log anything. If `get_members` is not implemented,
+            # partitioning is not implemented either, so it already has been
+            # logged at startup with a warning.
             pass
         except Exception as e:
             LOG.error('Unexpected error updating the task partitioner: %s', e)

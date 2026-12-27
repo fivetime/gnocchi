@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    ``gnocchi-metricd`` workers that were removed from the coordination group,
+    for example because the coordination backend was unavailable for longer
+    than the membership timeout, now join it again. They kept an outdated
+    share of the sacks until they were restarted.
+  - |
+    ``gnocchi-metricd`` no longer fails to update its share of the sacks
+    forever with ``Unexpected error updating the task partitioner: Unknown
+    node``.
